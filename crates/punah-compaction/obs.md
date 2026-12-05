@@ -1,0 +1,5 @@
+Just one subtle edge case in plan_compaction worth noting (not a safety bug, just a livelock/starvation edge case under tight disk space):
+• Greedy selection ignores usable_bytes until after packing up to max_input_bytes (plan_compaction lines 113–149):
+	• Suppose max_input_bytes = 4 GiB, usable_bytes = 512 MiB, and you have 4 sealed segments of 1 GiB each with 70% dead bytes (300 MiB live each).
+	• Because the greedy loop (lines 114–133) keeps adding segments until next_input > max_input_bytes, it packs all 4 segments (required_output_bytes = 1.2 GiB) and then fails at line 146 with NoCompactionHeadroom { required_bytes: 1.2 GiB, usable_bytes: 512 MiB }—even though compacting just 2 of those segments (required_output_bytes = 600 MiB, or 1 segment = 300 MiB) would have succeeded and freed 700 MiB of disk space!
+	• Checking next_headroom <= usable_bytes inside the candidate selection loop (whenever plan.input_segments.len() >= minimum_input_segments or conservative_live == 0) lets compaction make forward progress even when free disk space is tight!

@@ -1,0 +1,22 @@
+
+1. crates/punah-metadata (publication.rs)
+
+• Use full sync_all() instead of sync_data() (FileMetadataIo::flush & open): Switch self.file.sync_data() to self.file.sync_all() so filesystem extent-allocation metadata on file-extending manifest/journal appends is guaranteed durable before superblock slot updates are flushed.
+• Validate journal_tail.generation before writing manifest (publish_checkpoint): Check journal.generation == checkpoint.generation immediately after self.read_journal(pointer)? and before calling append_committed(manifest, ...) so a mismatched journal pointer doesn't leave orphaned manifest bytes on disk.
+• Check io.size() before allocating read_object buffer (read_object): Verify pointer.offset.checked_add(pointer.length).is_some_and(|end| end <= self.io.size()?) before allocating vec![0; length] (up to 64 MiB).
+• Upgrade MemoryIo in tests to simulate torn writes (publication.rs tests): Add a torn-write failure mode in MemoryIo::write_all_at that writes &bytes[..bytes.len() / 2] into durable before returning Err so every_publication_boundary_recovers_old_or_new_root exercises real torn 4 KiB sector writes.
+
+2. crates/punah-store (lib.rs & compaction_job.rs)
+
+• Torn-header resilience in active-segment suffix scan (lib.rs — replay): Inside the if candidate.scan_suffix loop (and only in scan_suffix, never strict_prefix), treat any Err(_) from copy_mapped_record or decode_ref (BadMagic, ChecksumMismatch, InvalidCommitMarker, Incomplete, InvalidTotalLength) as the end of the committed tail (break) instead of failing Store::open. A torn 128-byte header has non-zero magic bytes and currently triggers BadMagic instead of truncating cleanly.
+• Flush active segment before publishing manifest (lib.rs — publish_manifest): Call self.writer.device().sync_all()?; at the start of publish_manifest() (matching rotate() and finish_prepared_compaction()) so writer.reserved_boundary() never publishes unflushed Buffered bytes into strict_prefix.
+• Poison store if rotate() fails after swapping self.writer (lib.rs — rotate): If self.publish_manifest() returns Err inside rotate() after self.writer has already been replaced with the new segment, set self.poisoned = true before returning Err so foreground writes cannot append into an un-manifested segment.
+• Use Durability::Buffered inside compaction copy slices (compaction_job.rs — copy_compaction_slice): Change output.append_cohort(pending, Durability::LocalDurable) to Durability::Buffered. The compaction output file is private and unreferenced until prepare_compaction_output runs device.sync_all()? + sync_directory, eliminating redundant per-slice fsync stalls with zero durability loss.
+• Cap pending cohort size in compaction slices (compaction_job.rs — copy_compaction_slice): Clamp pending to MAX_COHORT_RECORDS (64) and break when !pending.is_empty() and pending_bytes + encoded_len > MAX_COHORT_BYTES (1 MiB) so custom CompactionSliceBudget values cannot trigger QueueFull on append_cohort.
+• Reject duplicate segments in CompactionPlan (compaction_job.rs — begin_compaction): Validate with a HashSet<(u32, u32)> that plan.input_segments contains no duplicate (id, generation) pairs so an external caller cannot double-copy live records from the same input segment.
+
+3. crates/punah-device (uring.rs, file.rs, crash.rs)
+
+• Add IO_DRAIN to io_uring Fsync SQEs (uring.rs — Pending::entry): Add .flags(squeue::Flags::IO_DRAIN) to opcode::Fsync so flush barriers cannot execute concurrently ahead of in-flight writes in the same SQ batch. (Optionally resubmit partial short writes 0 < res < len instead of failing the writer.)
+• Preallocate physical blocks on segment creation (file.rs & uring.rs — create): On Linux, use fallocate / posix_fallocate (falling back to file.set_len(capacity) on filesystems/OSes where unsupported) so segment files reserve real blocks upfront instead of creating sparse holes that risk delayed ENOSPC or unwritten-extent metadata lag.
+• Upgrade CrashDevice fault injection (crash.rs): Add a torn_write_at partial-prefix mode and an out-of-order completion toggle so SegmentWriter and Store crash tests directly exercise torn 128-byte headers and out-of-order cohort completions.

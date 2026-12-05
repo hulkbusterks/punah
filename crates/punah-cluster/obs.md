@@ -1,0 +1,3 @@
+Two tiny observations (not bugs, just good to keep in mind as you scale):
+• owner() is O(N) per lookup: Iterating all nodes and computing shard_hash_parts for each node is ideal for 3–64 cache nodes (Rendezvous hashing minimizes key movement on node join/leave to optimal 1/N), so there's nothing to change unless you ever grow past ~256 nodes.
+• Domain separation in ownership_score: shard_hash_parts([routing_key, &node.0.to_be_bytes()]) passes two slices—verify in punah-identity that shard_hash_parts hashes length-prefixed parts (or includes a separator) so routing_key = b"foo\x00..." + node = 1 can't collide with routing_key = b"foo" + node = ....
