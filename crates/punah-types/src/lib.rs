@@ -202,6 +202,47 @@ pub struct LeasePolicy {
     pub duration: Duration,
 }
 
+/// Bitflags for [`CausalEventRecord::flags`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+#[repr(transparent)]
+pub struct CausalEventFlags(pub u32);
+
+impl CausalEventFlags {
+    /// Marks a committed causal event that must be retained across compaction.
+    pub const CONTRACT_COMMIT: u32 = 1 << 0;
+    /// Marks a speculative or draft causal event eligible for compaction pruning.
+    pub const DRAFT: u32 = 1 << 1;
+}
+
+/// Fixed-size, 144-byte causal event payload stored in `PUNAH001` records.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CausalEventRecord {
+    /// Unique identifier for this causal event.
+    pub event_id: u64,
+    /// Identifier of the overarching agent decision or task.
+    pub decision_id: u64,
+    /// Parent event identifier in the causal chain (`0` for root events).
+    pub caused_by: u64,
+    /// XXH3-64 hash of the canonical AST symbol or location path.
+    pub location_hash: u64,
+    /// BLAKE3-256 hash of the prior value stored in `punah-store`.
+    pub old_val_hash: [u8; 32],
+    /// BLAKE3-256 hash of the new value stored in `punah-store`.
+    pub new_val_hash: [u8; 32],
+    /// BLAKE3-256 hash of the rationale or reason payload stored in `punah-store`.
+    pub reason_hash: [u8; 32],
+    /// Event creation timestamp in nanoseconds since the Unix epoch.
+    pub timestamp_ns: u64,
+    /// Bitflags from [`CausalEventFlags`].
+    pub flags: u32,
+    /// Explicit padding to maintain 8-byte alignment and 144-byte size.
+    #[allow(clippy::pub_underscore_fields)]
+    pub _pad: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<CausalEventRecord>() == 144);
+
 #[cfg(test)]
 mod tests {
     use super::*;

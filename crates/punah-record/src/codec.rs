@@ -1,11 +1,12 @@
 use punah_checksum::{Checksum, checksum};
-use punah_types::{ContentHash, Namespace, OperationHash};
+use punah_types::{CausalEventRecord, ContentHash, Namespace, OperationHash};
 
 const MAGIC: &[u8; 8] = b"PUNAH001";
 const VERSION: u16 = 1;
 const HEADER_LEN_FIELD: u16 = 128;
 const HEADER_LEN: usize = 128;
 pub const RECORD_HEADER_LEN: usize = HEADER_LEN;
+pub const CAUSAL_EVENT_PAYLOAD_LEN: usize = 144;
 const ALIGNMENT: usize = 8;
 const COMMIT_MARKER: u32 = 0xC011_17ED;
 pub const COMMIT_MARKER_OFFSET: u64 = 124;
@@ -15,6 +16,7 @@ pub const COMMIT_MARKER_OFFSET: u64 = 124;
 pub enum RecordType {
     Artifact = 1,
     Tombstone = 2,
+    CausalEvent = 3,
 }
 
 impl TryFrom<u8> for RecordType {
@@ -24,6 +26,7 @@ impl TryFrom<u8> for RecordType {
         match value {
             1 => Ok(Self::Artifact),
             2 => Ok(Self::Tombstone),
+            3 => Ok(Self::CausalEvent),
             other => Err(DecodeError::UnknownRecordType(other)),
         }
     }
@@ -124,6 +127,13 @@ impl RecordRef<'_> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DecodedRecordRef<'a> {
     pub record: RecordRef<'a>,
+    pub encoded_len: usize,
+}
+
+/// A validated causal event record and the total `PUNAH001` record bytes consumed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DecodedCausalEvent {
+    pub event: CausalEventRecord,
     pub encoded_len: usize,
 }
 
@@ -438,6 +448,88 @@ fn decode_validated_ref(
     })
 }
 
+/// Encodes a committed [`RecordType::CausalEvent`] record wrapping a 144-byte
+/// [`CausalEventRecord`] payload in little-endian byte order.
+///
+/// # Errors
+///
+/// Returns an error when the namespace or record exceeds version-1 format limits.
+pub fn encode_causal_event(
+    namespace: &Namespace,
+    event: &CausalEventRecord,
+) -> Result<Vec<u8>, EncodeError> {
+    let mut payload = vec![0_u8; CAUSAL_EVENT_PAYLOAD_LEN];
+    put_u64(&mut payload, 0, event.event_id);
+    put_u64(&mut payload, 8, event.decision_id);
+    put_u64(&mut payload, 16, event.caused_by);
+    put_u64(&mut payload, 24, event.location_hash);
+    payload[32..64].copy_from_slice(&event.old_val_hash);
+    payload[64..96].copy_from_slice(&event.new_val_hash);
+    payload[96..128].copy_from_slice(&event.reason_hash);
+    put_u64(&mut payload, 128, event.timestamp_ns);
+    put_u32(&mut payload, 136, event.flags);
+    put_u32(&mut payload, 140, event._pad);
+
+    let record = Record {
+        record_type: RecordType::CausalEvent,
+        flags: 0,
+        namespace: namespace.clone(),
+        key: event.location_hash.to_le_bytes().to_vec(),
+        sequence: event.event_id,
+        created_at_unix_ns: event.timestamp_ns,
+        expires_at_unix_ns: None,
+        operation_hash: event.reason_hash,
+        content_hash: event.new_val_hash,
+        dependencies: Vec::new(),
+        payload,
+    };
+    encode(&record)
+}
+
+/// Decodes and validates a committed [`RecordType::CausalEvent`] record,
+/// returning the 144-byte [`CausalEventRecord`] and consumed byte length.
+///
+/// # Errors
+///
+/// Returns [`DecodeError`] on truncated input, bad magic/version, missing commit
+/// marker, CRC32-C mismatch, non-causal record type, or invalid payload length.
+pub fn decode_causal_event(bytes: &[u8]) -> Result<DecodedCausalEvent, DecodeError> {
+    let decoded = decode_ref(bytes)?;
+    if decoded.record.record_type != RecordType::CausalEvent {
+        return Err(DecodeError::UnknownRecordType(
+            decoded.record.record_type as u8,
+        ));
+    }
+    let payload = decoded.record.payload;
+    if payload.len() != CAUSAL_EVENT_PAYLOAD_LEN {
+        let len_u32 = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+        return Err(DecodeError::InvalidTotalLength(len_u32));
+    }
+
+    let mut old_val_hash = [0_u8; 32];
+    old_val_hash.copy_from_slice(&payload[32..64]);
+    let mut new_val_hash = [0_u8; 32];
+    new_val_hash.copy_from_slice(&payload[64..96]);
+    let mut reason_hash = [0_u8; 32];
+    reason_hash.copy_from_slice(&payload[96..128]);
+
+    Ok(DecodedCausalEvent {
+        event: CausalEventRecord {
+            event_id: get_u64(payload, 0),
+            decision_id: get_u64(payload, 8),
+            caused_by: get_u64(payload, 16),
+            location_hash: get_u64(payload, 24),
+            old_val_hash,
+            new_val_hash,
+            reason_hash,
+            timestamp_ns: get_u64(payload, 128),
+            flags: get_u32(payload, 136),
+            _pad: get_u32(payload, 140),
+        },
+        encoded_len: decoded.encoded_len,
+    })
+}
+
 fn record_checksum(bytes: &[u8]) -> u32 {
     let mut checksum = Checksum::new();
     checksum.update(&bytes[0..116]);
@@ -584,6 +676,83 @@ mod tests {
         assert_eq!(
             committed_record_len(&committed[..RECORD_HEADER_LEN - 1]),
             Err(DecodeError::Incomplete)
+        );
+    }
+
+    fn sample_causal_event(flags: u32) -> CausalEventRecord {
+        CausalEventRecord {
+            event_id: 42,
+            decision_id: 1001,
+            caused_by: 41,
+            location_hash: 0xDEAD_BEEF_CAFE_BABE,
+            old_val_hash: [0x11; 32],
+            new_val_hash: [0x22; 32],
+            reason_hash: [0x33; 32],
+            timestamp_ns: 1_796_000_000_000_000_000,
+            flags,
+            _pad: 0,
+        }
+    }
+
+    #[test]
+    fn causal_event_round_trips() {
+        let namespace = Namespace::new(b"swarm").expect("valid namespace");
+        for flags in [
+            punah_types::CausalEventFlags::CONTRACT_COMMIT,
+            punah_types::CausalEventFlags::DRAFT,
+        ] {
+            let event = sample_causal_event(flags);
+            let bytes = encode_causal_event(&namespace, &event).expect("encode causal event");
+            assert_eq!(bytes.len() % ALIGNMENT, 0);
+
+            let decoded = decode_causal_event(&bytes).expect("decode causal event");
+            assert_eq!(decoded.event, event);
+            assert_eq!(decoded.encoded_len, bytes.len());
+        }
+    }
+
+    #[test]
+    fn causal_event_truncated_buffer_is_rejected() {
+        let namespace = Namespace::new(b"swarm").expect("valid namespace");
+        let event = sample_causal_event(punah_types::CausalEventFlags::CONTRACT_COMMIT);
+        let bytes = encode_causal_event(&namespace, &event).expect("encode causal event");
+
+        for end in 0..bytes.len() {
+            assert_eq!(
+                decode_causal_event(&bytes[..end]),
+                Err(DecodeError::Incomplete)
+            );
+        }
+    }
+
+    #[test]
+    fn causal_event_crc_corruption_is_detected() {
+        let namespace = Namespace::new(b"swarm").expect("valid namespace");
+        let event = sample_causal_event(punah_types::CausalEventFlags::DRAFT);
+        let original = encode_causal_event(&namespace, &event).expect("encode causal event");
+
+        let mut header_corrupt = original.clone();
+        header_corrupt[24] ^= 0x01;
+        assert_eq!(
+            decode_causal_event(&header_corrupt),
+            Err(DecodeError::HeaderChecksumMismatch)
+        );
+
+        let mut payload_corrupt = original;
+        let last = payload_corrupt.len() - 1;
+        payload_corrupt[last] ^= 0x80;
+        assert_eq!(
+            decode_causal_event(&payload_corrupt),
+            Err(DecodeError::RecordChecksumMismatch)
+        );
+    }
+
+    #[test]
+    fn causal_event_decoder_rejects_non_causal_record() {
+        let bytes = encode(&artifact()).expect("encode artifact");
+        assert_eq!(
+            decode_causal_event(&bytes),
+            Err(DecodeError::UnknownRecordType(RecordType::Artifact as u8))
         );
     }
 }
