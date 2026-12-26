@@ -293,6 +293,7 @@ impl Pending {
             Self::Flush { id } => opcode::Fsync::new(types::Fd(fd))
                 .flags(types::FsyncFlags::DATASYNC)
                 .build()
+                .flags(squeue::Flags::IO_DRAIN)
                 .user_data(id.0),
         }
     }

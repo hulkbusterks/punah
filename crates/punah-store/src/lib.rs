@@ -1205,6 +1205,7 @@ impl Store {
     }
 
     fn publish_manifest(&mut self) -> Result<(), StoreError> {
+        self.writer.device().sync_all()?;
         self.metadata_generation = self
             .metadata_generation
             .checked_add(1)
@@ -1463,6 +1464,7 @@ fn apply_replayed(
     let state = match decoded.record.record_type {
         RecordType::Artifact => EntryState::Live,
         RecordType::Tombstone => EntryState::Tombstone,
+        RecordType::CausalEvent => return Ok(()),
     };
     let version = Version {
         artifact_id: ArtifactId::new(decoded.record.content_hash),

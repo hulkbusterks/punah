@@ -10,8 +10,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let command = arguments.next().ok_or(usage())?;
     let directory = PathBuf::from(arguments.next().ok_or(usage())?);
     match command.as_str() {
-        "inspect" => println!("{:#?}", inspect(directory)?),
-        "quarantine-orphans" => println!("{:#?}", quarantine_orphans(directory)?),
+        "inspect" => {
+            if arguments.next().is_some() {
+                return Err(usage().into());
+            }
+            println!("{:#?}", inspect(directory)?);
+        }
+        "quarantine-orphans" => {
+            if arguments.next().is_some() {
+                return Err(usage().into());
+            }
+            println!("{:#?}", quarantine_orphans(directory)?);
+        }
         "import" | "repair" => {
             let segment_capacity = arguments.next().ok_or(usage())?.parse::<u64>()?;
             let namespace = arguments.next().unwrap_or_else(|| "default".to_owned());

@@ -122,17 +122,23 @@ impl EventBus {
             sender,
             lagged: Arc::clone(&lagged),
         });
-        self.shared
-            .subscribers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(Arc::downgrade(&sink));
+        let observed_cursor = {
+            let mut subscribers = self
+                .shared
+                .subscribers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cursor = self.current_cursor();
+            subscribers.push(Arc::downgrade(&sink));
+            cursor
+        };
         Subscription {
             receiver,
             _sink: sink,
             lagged,
             shared: Arc::clone(&self.shared),
-            observed_cursor: self.current_cursor(),
+            observed_cursor,
+            needs_resync: false,
             pending: None,
         }
     }
@@ -178,6 +184,7 @@ pub struct Subscription {
     lagged: Arc<AtomicBool>,
     shared: Arc<Shared>,
     observed_cursor: u64,
+    needs_resync: bool,
     pending: Option<LifecycleEvent>,
 }
 
@@ -197,7 +204,8 @@ pub enum Poll {
 impl Subscription {
     #[must_use]
     pub fn try_next(&mut self) -> Poll {
-        if self.lagged.swap(false, Ordering::AcqRel) {
+        if self.needs_resync || self.lagged.swap(false, Ordering::AcqRel) {
+            self.needs_resync = true;
             return self.lag();
         }
         let received = self.pending.take().map_or_else(
@@ -209,10 +217,14 @@ impl Subscription {
                 self.observed_cursor = event.cursor;
                 Poll::Event(event)
             }
-            Ok(_) => self.lag(),
+            Ok(_) => {
+                self.needs_resync = true;
+                self.lag()
+            }
             Err(TryRecvError::Empty) => {
                 let published = self.shared.cursor.load(Ordering::Acquire);
                 if published > self.observed_cursor {
+                    self.needs_resync = true;
                     self.lag()
                 } else {
                     Poll::Empty
@@ -225,6 +237,7 @@ impl Subscription {
     /// Marks a completed authoritative resnapshot as the new stream baseline.
     pub fn resynced_through(&mut self, cursor: u64) {
         self.observed_cursor = cursor;
+        self.needs_resync = false;
         self.lagged.store(false, Ordering::Release);
         self.pending = None;
         while let Ok(event) = self.receiver.try_recv() {

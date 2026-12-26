@@ -180,6 +180,7 @@ pub fn quarantine_orphans(directory: impl AsRef<Path>) -> Result<QuarantineRepor
     }
     let quarantine = unique_quarantine_directory(directory, "orphans")?;
     fs::create_dir_all(&quarantine)?;
+    sync_directory(directory)?;
     sync_directory(&directory.join("quarantine"))?;
     let mut moved = Vec::with_capacity(inspection.orphans.len());
     for orphan in inspection.orphans {
@@ -215,6 +216,7 @@ pub fn repair_corrupt_root(config: &StoreConfig) -> Result<ImportReport, AdminEr
     }
     let quarantine = unique_quarantine_directory(&config.directory, "metadata")?;
     fs::create_dir_all(&quarantine)?;
+    sync_directory(&config.directory)?;
     sync_directory(&config.directory.join("quarantine"))?;
     let metadata_path = config.directory.join("metadata.punah");
     let quarantined_metadata = quarantine.join("metadata.punah");

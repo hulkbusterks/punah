@@ -163,7 +163,7 @@ pub fn decode_aligned_extent<'a>(
         return Err(AlignedDecodeError::InvalidLength);
     }
     let used = usize::try_from(body_header.used).map_err(|_| AlignedDecodeError::InvalidLength)?;
-    if !(HEADER_LEN..=body.len()).contains(&used) {
+    if body_header.count == 0 || used == HEADER_LEN || !(HEADER_LEN..=body.len()).contains(&used) {
         return Err(AlignedDecodeError::InvalidLength);
     }
     if body[used..].iter().any(|byte| *byte != 0)
@@ -189,6 +189,9 @@ pub fn decode_aligned_extent<'a>(
     }
     if records.first().map_or(0, |record| record.record.sequence) != body_header.first_sequence
         || records.last().map_or(0, |record| record.record.sequence) != body_header.last_sequence
+        || records
+            .windows(2)
+            .any(|pair| pair[0].record.sequence >= pair[1].record.sequence)
     {
         return Err(AlignedDecodeError::SequenceMismatch);
     }

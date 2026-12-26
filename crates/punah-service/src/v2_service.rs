@@ -135,6 +135,36 @@ impl RuntimeService {
     #[must_use]
     #[allow(clippy::needless_pass_by_value, clippy::too_many_lines)]
     pub fn handle_v2_at(&self, request: Frame, now: SystemTime) -> Frame {
+        let total_frame_bytes = punah_protocol::v2::HEADER_LEN
+            .saturating_add(request.key.len())
+            .saturating_add(request.value.len());
+        if request.key.len() > self.limits.max_key_bytes {
+            return reply(
+                &request,
+                Status::Invalid,
+                Vec::new(),
+                crate::KEY_LIMIT.to_vec(),
+                0,
+            );
+        }
+        if request.value.len() > self.limits.max_value_bytes {
+            return reply(
+                &request,
+                Status::Invalid,
+                Vec::new(),
+                crate::VALUE_LIMIT.to_vec(),
+                0,
+            );
+        }
+        if total_frame_bytes > self.limits.max_frame_bytes {
+            return reply(
+                &request,
+                Status::Invalid,
+                Vec::new(),
+                crate::FRAME_LIMIT.to_vec(),
+                0,
+            );
+        }
         let command = match validate_v2(request.as_ref()) {
             Ok(command) => command,
             Err(error) => {

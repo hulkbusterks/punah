@@ -136,15 +136,22 @@ pub fn plan_compaction(
         let reclaimable = candidate.stats.reclaimable_bytes();
         let inferred_live = candidate.stats.total_bytes.saturating_sub(reclaimable);
         let conservative_live = candidate.stats.live_bytes.max(inferred_live);
+        let next_output = plan
+            .required_output_bytes
+            .checked_add(conservative_live)
+            .ok_or(PlanningError::ArithmeticOverflow)?;
+        let next_headroom = next_output
+            .checked_add(limits.output_safety_margin_bytes)
+            .ok_or(PlanningError::ArithmeticOverflow)?;
+        if !plan.input_segments.is_empty() && next_headroom > usable_bytes {
+            continue;
+        }
         plan.input_bytes = next_input;
         plan.reclaimable_bytes = plan
             .reclaimable_bytes
             .checked_add(reclaimable)
             .ok_or(PlanningError::ArithmeticOverflow)?;
-        plan.required_output_bytes = plan
-            .required_output_bytes
-            .checked_add(conservative_live)
-            .ok_or(PlanningError::ArithmeticOverflow)?;
+        plan.required_output_bytes = next_output;
         plan.input_segments.push(candidate.segment);
     }
     if plan.input_segments.is_empty() {

@@ -1,5 +1,6 @@
 //! Resumable copy state for one immutable-segment compaction plan.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use punah_compaction::CompactionPlan;
@@ -10,8 +11,9 @@ use punah_record::{committed_record_len, decode};
 use punah_types::{Durability, RecordLocation, SegmentId};
 
 use super::{
-    CompactionReport, PreparedCompaction, QUEUE_CAPACITY, Relocation, Store, StoreError,
-    copy_mapped_record, read_mapped_header, segment_path, sync_directory,
+    CompactionReport, MAX_COHORT_BYTES, MAX_COHORT_RECORDS, PreparedCompaction, QUEUE_CAPACITY,
+    Relocation, Store, StoreError, copy_mapped_record, read_mapped_header, segment_path,
+    sync_directory,
 };
 
 /// Maximum work admitted by one background copy slice.
@@ -119,8 +121,13 @@ impl Store {
     /// Returns an error for an invalid plan or output-file creation failure.
     pub fn begin_compaction(&mut self, plan: &CompactionPlan) -> Result<CompactionJob, StoreError> {
         self.ensure_writable()?;
+        let mut seen_inputs = HashSet::with_capacity(plan.input_segments.len());
         if plan.input_segments.is_empty()
             || plan.required_output_bytes > self.config.segment_capacity
+            || plan
+                .input_segments
+                .iter()
+                .any(|input| !seen_inputs.insert((input.id, input.generation)))
             || plan.input_segments.iter().any(|input| {
                 !self.sealed_segments.iter().any(|sealed| {
                     sealed.segment_id.0 == input.id && sealed.generation == input.generation
@@ -221,6 +228,7 @@ impl Store {
         let mut examined_bytes = 0_u64;
         let mut pending = Vec::new();
         let mut pending_metadata = Vec::new();
+        let mut pending_bytes = 0_u64;
         let mut record_bytes = Vec::new();
 
         while job.input_index < job.inputs.len() && examined_records < budget.records {
@@ -262,6 +270,14 @@ impl Store {
                 })?;
             let encoded_len_u64 =
                 u64::try_from(encoded_len).map_err(|_| StoreError::SegmentOverflow)?;
+            if !pending.is_empty()
+                && (pending.len() >= MAX_COHORT_RECORDS
+                    || pending_bytes
+                        .checked_add(encoded_len_u64)
+                        .is_none_or(|total| total > MAX_COHORT_BYTES))
+            {
+                break;
+            }
             if examined_records > 0
                 && examined_bytes
                     .checked_add(encoded_len_u64)
@@ -284,6 +300,9 @@ impl Store {
                     .map_err(|_| StoreError::SegmentOverflow)?,
             };
             if self.current_at(&decoded.record.key, decoded.record.sequence, old_location) {
+                pending_bytes = pending_bytes
+                    .checked_add(encoded_len_u64)
+                    .ok_or(StoreError::SegmentOverflow)?;
                 pending_metadata.push((
                     decoded.record.key.clone(),
                     decoded.record.sequence,
@@ -309,7 +328,7 @@ impl Store {
                 .as_mut()
                 .ok_or(StoreError::InvalidCompactionPlan)?;
             let completions = output
-                .append_cohort(pending, Durability::LocalDurable)
+                .append_cohort(pending, Durability::Buffered)
                 .map_err(|rejected| StoreError::Append(rejected.error))?;
             if completions.len() != pending_metadata.len() {
                 return Err(StoreError::InvalidCompactionPlan);

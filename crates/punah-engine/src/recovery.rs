@@ -3,12 +3,13 @@ use std::time::{Duration, SystemTime};
 use punah_record::{DecodeError, RECORD_HEADER_LEN, RecordRef, RecordType};
 use punah_types::{ArtifactEntry, Namespace, RecordLocation, SegmentId};
 
-use crate::ReferenceIndex;
+use crate::{ReferenceIndex, ShardedCausalIndex};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RecoveryError {
     Corrupt { offset: u64, source: DecodeError },
     OffsetOverflow,
+    InvalidShardCount,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -16,6 +17,7 @@ pub struct RecoveryReport {
     pub records_scanned: u64,
     pub artifacts_applied: u64,
     pub tombstones_applied: u64,
+    pub causal_events_applied: u64,
     pub committed_boundary: u64,
 }
 
@@ -35,7 +37,27 @@ pub fn recover_segment(
     segment_id: SegmentId,
     generation: u32,
 ) -> Result<(ReferenceIndex, RecoveryReport), RecoveryError> {
+    let (index, _causal, report) = recover_segment_with_causal(bytes, segment_id, generation, 1)?;
+    Ok((index, report))
+}
+
+/// Rebuilds both the artifact [`ReferenceIndex`] and the dual-indexed
+/// [`ShardedCausalIndex`] from a segment's contiguous committed prefix.
+///
+/// # Errors
+///
+/// Returns [`RecoveryError::InvalidShardCount`] when `causal_shard_count` is
+/// zero or not a power of two, [`RecoveryError::Corrupt`] for invalid committed
+/// data, and [`RecoveryError::OffsetOverflow`] when a location overflows.
+pub fn recover_segment_with_causal(
+    bytes: &[u8],
+    segment_id: SegmentId,
+    generation: u32,
+    causal_shard_count: usize,
+) -> Result<(ReferenceIndex, ShardedCausalIndex, RecoveryReport), RecoveryError> {
     let mut index = ReferenceIndex::default();
+    let mut causal_index = ShardedCausalIndex::new(causal_shard_count)
+        .map_err(|_| RecoveryError::InvalidShardCount)?;
     let mut report = RecoveryReport::default();
     let mut cursor = 0_usize;
 
@@ -61,6 +83,7 @@ pub fn recover_segment(
             u32::try_from(decoded.encoded_len).map_err(|_| RecoveryError::OffsetOverflow)?;
         apply_recovered_record(
             &mut index,
+            &mut causal_index,
             &mut report,
             decoded.record,
             RecordLocation {
@@ -79,11 +102,12 @@ pub fn recover_segment(
             u64::try_from(cursor).map_err(|_| RecoveryError::OffsetOverflow)?;
     }
 
-    Ok((index, report))
+    Ok((index, causal_index, report))
 }
 
 fn apply_recovered_record(
     index: &mut ReferenceIndex,
+    causal_index: &mut ShardedCausalIndex,
     report: &mut RecoveryReport,
     record: RecordRef<'_>,
     mut location: RecordLocation,
@@ -119,6 +143,17 @@ fn apply_recovered_record(
             if index.apply_tombstone(&namespace, &record.content_hash, record.sequence, location) {
                 report.tombstones_applied += 1;
             }
+        }
+        RecordType::CausalEvent => {
+            let event =
+                punah_record::decode_causal_event_payload(record.payload).map_err(|source| {
+                    RecoveryError::Corrupt {
+                        offset: location.offset,
+                        source,
+                    }
+                })?;
+            causal_index.insert_recovered(&event, location);
+            report.causal_events_applied += 1;
         }
     }
     Ok(())

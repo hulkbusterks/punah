@@ -1,4 +1,5 @@
-use std::collections::VecDeque;
+use std::cmp::{Ordering, Reverse};
+use std::collections::BinaryHeap;
 use std::time::SystemTime;
 
 use punah_identity::shard_hash_parts;
@@ -23,7 +24,7 @@ pub struct ExpiryReport {
     pub reclaimed_bytes: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct ExpiryRecord {
     namespace: Namespace,
     content_hash: ContentHash,
@@ -32,10 +33,25 @@ struct ExpiryRecord {
     location: RecordLocation,
 }
 
+impl Ord for ExpiryRecord {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.expires_at
+            .cmp(&other.expires_at)
+            .then_with(|| self.sequence.cmp(&other.sequence))
+            .then_with(|| self.content_hash.cmp(&other.content_hash))
+    }
+}
+
+impl PartialOrd for ExpiryRecord {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 #[derive(Default)]
 struct Shard {
     index: ReferenceIndex,
-    expiries: VecDeque<ExpiryRecord>,
+    expiries: BinaryHeap<Reverse<ExpiryRecord>>,
 }
 
 /// A deterministic, power-of-two partitioning of the reference index.
@@ -108,7 +124,7 @@ impl ShardedIndex {
             return false;
         }
         if let Some(expiry) = expiry {
-            insert_expiry_sorted(&mut shard.expiries, expiry);
+            shard.expiries.push(Reverse(expiry));
         }
         true
     }
@@ -140,7 +156,7 @@ impl ShardedIndex {
             let shard_index = self.expiry_cursor;
             self.expiry_cursor = (self.expiry_cursor + 1) & (shard_count - 1);
             let shard = &mut self.shards[shard_index];
-            let Some(expiry) = shard.expiries.front() else {
+            let Some(Reverse(expiry)) = shard.expiries.peek() else {
                 empty_shards += 1;
                 continue;
             };
@@ -149,7 +165,7 @@ impl ShardedIndex {
                 continue;
             }
             empty_shards = 0;
-            let Some(expiry) = shard.expiries.pop_front() else {
+            let Some(Reverse(expiry)) = shard.expiries.pop() else {
                 continue;
             };
             report.examined += 1;
@@ -183,14 +199,6 @@ impl ShardedIndex {
     pub fn is_empty(&self) -> bool {
         self.shards.iter().all(|shard| shard.index.is_empty())
     }
-}
-
-fn insert_expiry_sorted(expiries: &mut VecDeque<ExpiryRecord>, expiry: ExpiryRecord) {
-    let position = expiries
-        .iter()
-        .position(|current| current.expires_at > expiry.expires_at)
-        .unwrap_or(expiries.len());
-    expiries.insert(position, expiry);
 }
 
 #[cfg(test)]

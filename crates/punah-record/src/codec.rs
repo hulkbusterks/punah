@@ -410,7 +410,12 @@ fn decode_validated_ref(
         .and_then(|length| length.checked_add(dependency_bytes))
         .and_then(|length| length.checked_add(payload_len))
         .ok_or(DecodeError::LengthOverflow)?;
-    if content_end > total_len {
+    if content_end > total_len
+        || align_up(content_end, ALIGNMENT) != Some(total_len)
+        || encoded[content_end..total_len]
+            .iter()
+            .any(|&byte| byte != 0)
+    {
         return Err(DecodeError::InvalidTotalLength(total_len_u32));
     }
 
@@ -500,7 +505,20 @@ pub fn decode_causal_event(bytes: &[u8]) -> Result<DecodedCausalEvent, DecodeErr
             decoded.record.record_type as u8,
         ));
     }
-    let payload = decoded.record.payload;
+    let event = decode_causal_event_payload(decoded.record.payload)?;
+    Ok(DecodedCausalEvent {
+        event,
+        encoded_len: decoded.encoded_len,
+    })
+}
+
+/// Decodes a 144-byte little-endian [`CausalEventRecord`] from an already
+/// validated `PUNAH001` record payload.
+///
+/// # Errors
+///
+/// Returns [`DecodeError::InvalidTotalLength`] when `payload.len() != 144`.
+pub fn decode_causal_event_payload(payload: &[u8]) -> Result<CausalEventRecord, DecodeError> {
     if payload.len() != CAUSAL_EVENT_PAYLOAD_LEN {
         let len_u32 = u32::try_from(payload.len()).unwrap_or(u32::MAX);
         return Err(DecodeError::InvalidTotalLength(len_u32));
@@ -513,20 +531,17 @@ pub fn decode_causal_event(bytes: &[u8]) -> Result<DecodedCausalEvent, DecodeErr
     let mut reason_hash = [0_u8; 32];
     reason_hash.copy_from_slice(&payload[96..128]);
 
-    Ok(DecodedCausalEvent {
-        event: CausalEventRecord {
-            event_id: get_u64(payload, 0),
-            decision_id: get_u64(payload, 8),
-            caused_by: get_u64(payload, 16),
-            location_hash: get_u64(payload, 24),
-            old_val_hash,
-            new_val_hash,
-            reason_hash,
-            timestamp_ns: get_u64(payload, 128),
-            flags: get_u32(payload, 136),
-            _pad: get_u32(payload, 140),
-        },
-        encoded_len: decoded.encoded_len,
+    Ok(CausalEventRecord {
+        event_id: get_u64(payload, 0),
+        decision_id: get_u64(payload, 8),
+        caused_by: get_u64(payload, 16),
+        location_hash: get_u64(payload, 24),
+        old_val_hash,
+        new_val_hash,
+        reason_hash,
+        timestamp_ns: get_u64(payload, 128),
+        flags: get_u32(payload, 136),
+        _pad: get_u32(payload, 140),
     })
 }
 

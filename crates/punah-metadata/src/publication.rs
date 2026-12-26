@@ -86,7 +86,7 @@ impl FileMetadataIo {
             .open(path)?;
         if file.metadata()?.len() < SUPERBLOCK_REGION_SIZE {
             file.set_len(SUPERBLOCK_REGION_SIZE)?;
-            file.sync_data()?;
+            file.sync_all()?;
         }
         Ok(Self { file })
     }
@@ -116,7 +116,7 @@ impl MetadataIo for FileMetadataIo {
         self.file.write_all(bytes)
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.file.sync_data()
+        self.file.sync_all()
     }
 }
 
@@ -228,7 +228,10 @@ impl<I: MetadataIo> MetadataPublisher<I> {
             }
         }
         if let Some(pointer) = journal_tail {
-            self.read_journal(pointer)?;
+            let journal = self.read_journal(pointer)?;
+            if journal.generation != checkpoint.generation {
+                return Err(PublicationError::GenerationMismatch);
+            }
         }
         let manifest = encode_uncommitted_manifest(checkpoint)?;
         let checkpoint_pointer =
@@ -316,6 +319,14 @@ impl<I: MetadataIo> MetadataPublisher<I> {
         if pointer.offset < SUPERBLOCK_REGION_SIZE
             || pointer.length == 0
             || pointer.length > MAX_METADATA_OBJECT_SIZE
+        {
+            return Err(PublicationError::InvalidPointer);
+        }
+        let file_size = self.io.size()?;
+        if pointer
+            .offset
+            .checked_add(pointer.length)
+            .is_none_or(|end| end > file_size)
         {
             return Err(PublicationError::InvalidPointer);
         }

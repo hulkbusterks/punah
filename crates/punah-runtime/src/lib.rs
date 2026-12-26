@@ -580,6 +580,9 @@ impl Runtime {
         if !compaction.is_valid() {
             return Err(OpenError::InvalidCompactionPolicy);
         }
+        if has_excess_shard_directory(&config.directory, config.shard_count) {
+            return Err(OpenError::InvalidShardCount);
+        }
         let mut stores = Vec::with_capacity(config.shard_count);
         for shard in 0..config.shard_count {
             let shard_config = StoreConfig {
@@ -993,6 +996,26 @@ fn execute_mutation_run(
             }
         }
     }
+}
+
+fn has_excess_shard_directory(directory: &std::path::Path, shard_count: usize) -> bool {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        let Some(suffix) = name.strip_prefix("shard-") else {
+            return false;
+        };
+        suffix.len() == 4
+            && suffix.bytes().all(|byte| byte.is_ascii_digit())
+            && suffix
+                .parse::<usize>()
+                .is_ok_and(|shard_index| shard_index >= shard_count && entry.path().is_dir())
+    })
 }
 
 fn lease_token(runtime_epoch: u64, sequence: u64) -> LeaseToken {
